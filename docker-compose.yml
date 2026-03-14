@@ -1,0 +1,214 @@
+# Unified Docker Compose for Behemoth Multi-Repo System
+# Brings up all services for E2E testing and development
+#
+# Usage (monorepo mode - repos are siblings):
+#   docker-compose up -d                    # Start all services
+#   docker-compose up -d trader coordinator # Start specific services
+#   docker-compose --profile e2e up         # Include E2E test runner
+#
+# Usage (polyrepo mode - repos are in different locations):
+#   export BEHEMOTH_TRADER_PATH=/path/to/behemoth-trader
+#   export BEHEMOTH_COORDINATOR_PATH=/path/to/behemoth-coordinator
+#   export BEHEMOTH_RESEARCHER_PATH=/path/to/behemoth-researcher
+#   export BEHEMOTH_E2E_PATH=/path/to/behemoth-e2e
+#   docker-compose up -d
+#
+version: "3.9"
+
+networks:
+  behemoth-net:
+    driver: bridge
+
+volumes:
+  timescaledb-data:
+  redis-data:
+  nats-data:
+
+services:
+  # ============================================================================
+  # Infrastructure Services
+  # ============================================================================
+  
+  timescaledb:
+    image: timescale/timescaledb:latest-pg15
+    restart: unless-stopped
+    networks: [behemoth-net]
+    ports: ["5433:5432"]  # Use 5433 on host to avoid conflicts
+    volumes:
+      - timescaledb-data:/var/lib/postgresql/data
+      - ${BEHEMOTH_TRADER_PATH:-../behemoth-trader}/migrations:/docker-entrypoint-initdb.d
+    environment:
+      POSTGRES_DB: trading
+      POSTGRES_USER: trading
+      POSTGRES_PASSWORD: trading
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U trading -d trading"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    networks: [behemoth-net]
+    ports: ["6379:6379"]
+    volumes:
+      - redis-data:/data
+    command: redis-server --appendonly yes
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  nats:
+    image: nats:2.10-alpine
+    restart: unless-stopped
+    networks: [behemoth-net]
+    ports:
+      - "4222:4222"   # Client connections
+      - "8222:8222"   # HTTP monitoring
+    command: ["--jetstream", "--http_port", "8222"]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8222/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # ============================================================================
+  # Paper Trading Services (ADR-017)
+  # ============================================================================
+
+  # HyPaper: Hyperliquid-compatible paper trading backend
+  # Matches orders against live mid-prices with realistic fee/funding simulation
+  hypaper:
+    image: ghcr.io/gigabraingg/hypaper:latest
+    restart: unless-stopped
+    networks: [behemoth-net]
+    ports:
+      - "3001:3001"     # REST API (primary)
+      - "3002:3002"     # Additional experiment ports
+      - "3003:3003"
+      - "3004:3004"
+      - "3005:3005"
+    environment:
+      # Starting capital for paper trading accounts
+      STARTING_CAPITAL: "100000"
+      # Port for the primary HyPaper instance
+      PORT: "3001"
+      # Enable multi-port mode for concurrent experiments
+      MULTI_PORT_ENABLED: "true"
+      PORT_RANGE_START: "3001"
+      PORT_RANGE_END: "3005"
+      # Log level
+      LOG_LEVEL: "info"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:3001/info"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ============================================================================
+  # Core Services
+  # ============================================================================
+
+  trader:
+    build:
+      context: ${BEHEMOTH_TRADER_PATH:-../behemoth-trader}
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    networks: [behemoth-net]
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: "postgresql://trading:trading@timescaledb:5432/trading"
+      REDIS_URL: "redis://redis:6379"
+      NATS_URL: "nats://nats:4222"
+      GRPC_PORT: "50051"
+      HTTP_PORT: "8080"
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+    ports:
+      - "8090:8080"     # HTTP API (use 8090 on host to avoid conflicts)
+      - "50051:50051"   # gRPC (for coordinator)
+    healthcheck:
+      test: ["CMD", "bun", "-e", "fetch('http://localhost:8080/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  coordinator:
+    build:
+      context: ${BEHEMOTH_COORDINATOR_PATH:-../behemoth-coordinator}
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    networks: [behemoth-net]
+    environment:
+      NODE_ENV: production
+      TRADER_GRPC_URL: "trader:50051"
+      LIBP2P_LISTEN_ADDRESSES: "/ip4/0.0.0.0/tcp/4001"
+      NOISE_INJECTION_ENABLED: "true"
+      NOISE_INJECTION_RANGE: "0.05"
+      FALSE_REJECTION_RATE: "0.05"
+      HTTP_PORT: "8081"
+    depends_on:
+      trader:
+        condition: service_healthy
+    ports:
+      - "4001:4001"     # libp2p P2P
+      - "8081:8081"     # HTTP API
+      - "50052:50051"   # gRPC (external)
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:8081/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  researcher:
+    build:
+      context: ${BEHEMOTH_RESEARCHER_PATH:-../behemoth-researcher}
+      dockerfile: Dockerfile
+    restart: "no"
+    networks: [behemoth-net]
+    environment:
+      NODE_ENV: production
+      HTTP_PORT: "8082"
+      COORDINATOR_MULTIADDR: "/dns4/coordinator/tcp/4001"
+      COORDINATOR_HTTP_URL: "http://coordinator:8081"
+    depends_on:
+      coordinator:
+        condition: service_healthy
+    ports:
+      - "8092:8082"     # HTTP health
+      - "4002:4001"     # libp2p P2P
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:8082/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ============================================================================
+  # E2E Test Runner (only with --profile e2e)
+  # ============================================================================
+  
+  e2e-tests:
+    build:
+      context: ${BEHEMOTH_E2E_PATH:-../behemoth-e2e}
+      dockerfile: Dockerfile
+    profiles: ["e2e"]
+    networks: [behemoth-net]
+    environment:
+      TRADER_URL: "http://trader:8080"
+      TRADER_GRPC_URL: "trader:50051"
+      COORDINATOR_URL: "http://coordinator:8081"
+      COORDINATOR_P2P: "/dns4/coordinator/tcp/4001"
+    depends_on:
+      trader:
+        condition: service_healthy
+      coordinator:
+        condition: service_healthy
+
