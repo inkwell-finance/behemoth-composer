@@ -125,6 +125,12 @@ services:
       NATS_URL: "nats://nats:4222"
       GRPC_PORT: "50051"
       HTTP_PORT: "8080"
+      # gRPC mTLS — dev default is insecure.
+      # For production: remove GRPC_INSECURE, mount cert volume, and set:
+      #   GRPC_CA_CERT=/run/secrets/grpc/ca.crt
+      #   GRPC_SERVER_KEY=/run/secrets/grpc/server.key
+      #   GRPC_SERVER_CERT=/run/secrets/grpc/server.crt
+      GRPC_INSECURE: "true"
     depends_on:
       timescaledb:
         condition: service_healthy
@@ -155,6 +161,12 @@ services:
       NOISE_INJECTION_RANGE: "0.05"
       FALSE_REJECTION_RATE: "0.05"
       HTTP_PORT: "8081"
+      # gRPC mTLS — dev default is insecure.
+      # For production: remove GRPC_INSECURE, mount cert volume, and set:
+      #   GRPC_CA_CERT=/run/secrets/grpc/ca.crt
+      #   GRPC_CLIENT_KEY=/run/secrets/grpc/client.key
+      #   GRPC_CLIENT_CERT=/run/secrets/grpc/client.crt
+      GRPC_INSECURE: "true"
     depends_on:
       trader:
         condition: service_healthy
@@ -163,7 +175,7 @@ services:
       - "8081:8081"     # HTTP API
       - "50052:50051"   # gRPC (external)
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://localhost:8081/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      test: ["CMD", "tsx", "-e", "fetch('http://localhost:8081/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -186,7 +198,7 @@ services:
       - "8092:8082"     # HTTP health
       - "4002:4001"     # libp2p P2P
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://localhost:8082/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      test: ["CMD", "tsx", "-e", "fetch('http://localhost:8082/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -206,6 +218,7 @@ services:
       TRADER_GRPC_URL: "trader:50051"
       COORDINATOR_URL: "http://coordinator:8081"
       COORDINATOR_P2P: "/dns4/coordinator/tcp/4001"
+      RESEARCHER_URL: "http://researcher:8082"
     depends_on:
       trader:
         condition: service_healthy
